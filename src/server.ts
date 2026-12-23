@@ -11,6 +11,8 @@ import {
 } from '@modelcontextprotocol/ext-apps/server';
 import {
   type DeckManifest,
+  formatBytes,
+  MAX_FILE_SIZE_MB,
   PptRendererStore,
   pickLocalPptFile,
 } from './renderer';
@@ -48,9 +50,15 @@ async function readAppHtml(): Promise<string> {
 }
 
 /**
- * 裁剪演示文稿元数据，保证 CallToolResult 体积远小于 1 MiB 上限
+ * 按总页数动态裁剪演示文稿元数据，保证哪怕 200 页、50 MB 大文件，
+ * CallToolResult 体积也严格远低于 1 MiB 上限；完整正文与备注在按页加载时补全
  */
 function toClientDeckSummary(manifest: DeckManifest) {
+  const count = Math.max(1, manifest.slideCount);
+  // 控制所有页面文本+备注总字符数在 ~120K 以内（UTF-8 < 360 KB）
+  const perSlideTextLimit = Math.min(1200, Math.max(120, Math.floor(60_000 / count)));
+  const perSlideNotesLimit = Math.min(1200, Math.max(120, Math.floor(60_000 / count)));
+
   return {
     deckId: manifest.deckId,
     filePath: manifest.filePath,
@@ -65,10 +73,9 @@ function toClientDeckSummary(manifest: DeckManifest) {
     renderedAt: manifest.renderedAt,
     slides: manifest.slides.map((s) => ({
       index: s.index,
-      title: s.title,
-      // 保留前 1500 字供前端全文检索与大纲预览，避免超大演示文稿导致体积膨胀
-      text: s.text.length > 1500 ? `${s.text.slice(0, 1500)}…` : s.text,
-      notes: s.notes.length > 1500 ? `${s.notes.slice(0, 1500)}…` : s.notes,
+      title: s.title.length > 160 ? `${s.title.slice(0, 160)}…` : s.title,
+      text: s.text.length > perSlideTextLimit ? `${s.text.slice(0, perSlideTextLimit)}…` : s.text,
+      notes: s.notes.length > perSlideNotesLimit ? `${s.notes.slice(0, perSlideNotesLimit)}…` : s.notes,
       hasImage: Boolean(s.imageFile),
       hasNotes: Boolean(s.notes && s.notes.trim().length > 0),
     })),
@@ -83,7 +90,7 @@ async function main() {
   const server = new McpServer(
     {
       name: 'ppt-preview',
-      version: '1.0.0',
+      version: '1.1.0',
     },
     {
       capabilities: {
@@ -133,7 +140,7 @@ async function main() {
     {
       title: 'PPT 预览',
       description:
-        '在侧栏中打开本地 PowerPoint (.pptx/.ppt/.potx/.ppsx/.pptm) 演示文稿预览面板。所有参数均可省略：不传 filePath 时打开欢迎页与最近浏览列表。',
+        `在侧栏中打开本地 PowerPoint (.pptx/.ppt/.potx/.ppsx/.pptm) 演示文稿预览面板（支持最大 ${MAX_FILE_SIZE_MB} MB 文件）。所有参数均可省略：不传 filePath 时打开欢迎页与最近浏览列表。`,
       inputSchema: {
         filePath: z
           .string()
@@ -204,7 +211,7 @@ async function main() {
           content: [
             {
               type: 'text',
-              text: `已在侧栏加载《${manifest.fileName}》（共 ${manifest.slideCount} 页，当前定位第 ${targetSlide} 页，渲染引擎：${manifest.engine}）。`,
+              text: `已在侧栏加载《${manifest.fileName}》（${formatBytes(manifest.fileSize)}，共 ${manifest.slideCount} 页，当前定位第 ${targetSlide} 页，渲染引擎：${manifest.engine}）。`,
             },
           ],
           structuredContent: {

@@ -1,8 +1,8 @@
 {
   "name": "ppt-preview",
   "displayName": "PPT 侧栏预览",
-  "version": "1.0.0",
-  "description": "在 Google Antigravity 侧栏中高清预览本地 PowerPoint (.pptx/.ppt/.potx) 演示文稿，支持翻页、缩放、网格总览、全文搜索与演讲者备注查看。",
+  "version": "1.1.0",
+  "description": "在 Google Antigravity 侧栏中高清预览本地 PowerPoint (.pptx/.ppt/.potx) 演示文稿（支持最大 50 MB 大文件），支持翻页、缩放、网格总览、全文搜索与演讲者备注查看。",
   "author": "zhuofan347-ux",
   "repository": "https://github.com/zhuofan347-ux/antigravity-ppt-preview",
   "logo": "assets/logo.svg",

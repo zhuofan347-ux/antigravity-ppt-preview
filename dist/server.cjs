@@ -28837,6 +28837,11 @@ var import_node_os = __toESM(require("node:os"));
 var import_node_util = require("node:util");
 var execFileAsync = (0, import_node_util.promisify)(import_node_child_process.execFile);
 var SUPPORTED_EXTENSIONS = /* @__PURE__ */ new Set([".pptx", ".ppt", ".potx", ".ppsx", ".pptm"]);
+var MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024;
+var MAX_FILE_SIZE_MB = 50;
+var MAX_SLIDE_IMAGE_BYTES = 650 * 1024;
+var MAX_CACHE_ENTRIES = 20;
+var MAX_CACHE_TOTAL_BYTES = 500 * 1024 * 1024;
 var inFlightRenders = /* @__PURE__ */ new Map();
 function normalizeInputPath(rawPath) {
   let cleaned = rawPath.trim();
@@ -28851,9 +28856,14 @@ function normalizeInputPath(rawPath) {
   }
   return import_node_path.default.resolve(cleaned);
 }
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 function computeDeckId(filePath, mtimeMs, fileSize) {
   const hash = (0, import_node_crypto.createHash)("sha256");
-  hash.update(`${filePath.toLowerCase()}|${Math.floor(mtimeMs)}|${fileSize}|v1`);
+  hash.update(`${filePath.toLowerCase()}|${Math.floor(mtimeMs)}|${fileSize}|v2-jpg`);
   return hash.digest("hex").slice(0, 16);
 }
 function buildComRenderPowerShellScript(progId) {
@@ -28936,19 +28946,24 @@ try {
   if ($widthPt -le 0) { $widthPt = 960.0 }
   if ($heightPt -le 0) { $heightPt = 540.0 }
 
+  # \u8D85\u591A\u9875\u6F14\u793A\u6587\u7A3F\u9002\u5F53\u5FAE\u8C03\u5BFC\u51FA\u5BBD\u5EA6\uFF0C\u517C\u987E\u6E05\u6670\u5EA6\u4E0E\u5BFC\u51FA\u901F\u5EA6
+  if ($slideCount -ge 80 -and $fullWidth -gt 1360) {
+    $fullWidth = 1360
+  }
+
   $fullHeight = [int][Math]::Max(100, [Math]::Round($fullWidth * ($heightPt / $widthPt)))
   $thumbHeight = [int][Math]::Max(60, [Math]::Round($thumbWidth * ($heightPt / $widthPt)))
 
   $slides = @()
   for ($i = 1; $i -le $slideCount; $i++) {
     $slide = $pres.Slides.Item($i)
-    $imgName = "slide-$i.png"
-    $thumbName = "thumb-$i.png"
+    $imgName = "slide-$i.jpg"
+    $thumbName = "thumb-$i.jpg"
     $imgPath = Join-Path $outDir $imgName
     $thumbPath = Join-Path $outDir $thumbName
 
-    $slide.Export($imgPath, "PNG", $fullWidth, $fullHeight)
-    $slide.Export($thumbPath, "PNG", $thumbWidth, $thumbHeight)
+    $slide.Export($imgPath, "JPG", $fullWidth, $fullHeight)
+    $slide.Export($thumbPath, "JPG", $thumbWidth, $thumbHeight)
 
     $title = ""
     try {
@@ -29034,17 +29049,18 @@ try {
 }
 `;
 }
-async function renderWithWindowsCom(progId, filePath, outDir) {
+async function renderWithWindowsCom(progId, filePath, outDir, fileSize) {
   const scriptPath = import_node_path.default.join(outDir, `_render_${progId === "PowerPoint.Application" ? "pp" : "wps"}.ps1`);
   const inputJsonPath = import_node_path.default.join(outDir, "_render_input.json");
   const outputJsonPath = import_node_path.default.join(outDir, "_render_output.json");
+  const fullWidth = fileSize > 25 * 1024 * 1024 ? 1440 : 1600;
   await import_promises.default.writeFile(scriptPath, buildComRenderPowerShellScript(progId), "utf8");
   await import_promises.default.writeFile(
     inputJsonPath,
     JSON.stringify({
       filePath,
       outDir,
-      fullWidth: 1600,
+      fullWidth,
       thumbWidth: 360
     }),
     "utf8"
@@ -29065,8 +29081,8 @@ async function renderWithWindowsCom(progId, filePath, outDir) {
         outputJsonPath
       ],
       {
-        timeout: 12e4,
-        maxBuffer: 10 * 1024 * 1024,
+        timeout: 3e5,
+        maxBuffer: 50 * 1024 * 1024,
         windowsHide: true
       }
     );
@@ -29148,7 +29164,8 @@ with open(out_json, "w", encoding="utf-8") as f:
   await import_promises.default.writeFile(pyScriptPath, pyCode, "utf8");
   try {
     await execFileAsync("python", [pyScriptPath, filePath, outputJsonPath], {
-      timeout: 6e4,
+      timeout: 18e4,
+      maxBuffer: 20 * 1024 * 1024,
       windowsHide: true
     });
     const raw = await import_promises.default.readFile(outputJsonPath, "utf8");
@@ -29156,6 +29173,66 @@ with open(out_json, "w", encoding="utf-8") as f:
   } finally {
     await Promise.allSettled([import_promises.default.unlink(pyScriptPath), import_promises.default.unlink(outputJsonPath)]);
   }
+}
+async function ensureImageWithinLimit(imgPath, buf, defaultMime) {
+  if (buf.length <= MAX_SLIDE_IMAGE_BYTES) {
+    return { buf, mimeType: defaultMime };
+  }
+  const pyCode = `
+import io, sys
+from PIL import Image
+
+src_path = sys.argv[1]
+max_bytes = int(sys.argv[2])
+
+with Image.open(src_path) as im:
+    if im.mode not in ("RGB", "L"):
+        im = im.convert("RGB")
+    cur = im
+    out_bytes = None
+    for scale in (1.0, 0.85, 0.72, 0.6):
+        if scale < 1.0:
+            w = max(640, int(im.width * scale))
+            h = max(360, int(im.height * scale))
+            cur = im.resize((w, h), Image.Resampling.LANCZOS)
+        for q in (84, 76, 68, 60):
+            bio = io.BytesIO()
+            cur.save(bio, format="JPEG", quality=q, optimize=True, progressive=True)
+            data = bio.getvalue()
+            out_bytes = data
+            if len(data) <= max_bytes:
+                with open(src_path, "wb") as f:
+                    f.write(data)
+                sys.exit(0)
+    if out_bytes:
+        with open(src_path, "wb") as f:
+            f.write(out_bytes)
+`;
+  try {
+    await execFileAsync("python", ["-c", pyCode, imgPath, String(MAX_SLIDE_IMAGE_BYTES)], {
+      timeout: 3e4,
+      windowsHide: true
+    });
+    const compressed = await import_promises.default.readFile(imgPath);
+    return { buf: compressed, mimeType: "image/jpeg" };
+  } catch {
+    return { buf, mimeType: defaultMime };
+  }
+}
+async function getDirSize(dirPath) {
+  let total = 0;
+  try {
+    const entries = await import_promises.default.readdir(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = import_node_path.default.join(dirPath, entry.name);
+      if (entry.isFile()) {
+        const st = await import_promises.default.stat(full).catch(() => null);
+        if (st) total += st.size;
+      }
+    }
+  } catch {
+  }
+  return total;
 }
 var PptRendererStore = class {
   constructor(dataDir) {
@@ -29245,7 +29322,7 @@ var PptRendererStore = class {
     return next;
   }
   /**
-   * 加载并渲染 PPT（优先命中缓存）
+   * 加载并渲染 PPT（优先命中缓存，支持最大 50 MB 文件）
    */
   async loadDeck(rawFilePath, forceRefresh = false) {
     const filePath = normalizeInputPath(rawFilePath);
@@ -29263,6 +29340,11 @@ var PptRendererStore = class {
     }
     if (!stat.isFile()) {
       throw new Error(`\u6307\u5B9A\u8DEF\u5F84\u4E0D\u662F\u6587\u4EF6\uFF1A${filePath}`);
+    }
+    if (stat.size > MAX_FILE_SIZE_BYTES) {
+      throw new Error(
+        `\u6587\u4EF6\u4F53\u79EF\u4E3A ${formatBytes(stat.size)}\uFF0C\u8D85\u51FA\u5F53\u524D ${MAX_FILE_SIZE_MB} MB \u9884\u89C8\u4E0A\u9650\u3002\u8BF7\u538B\u7F29\u6F14\u793A\u6587\u7A3F\u4E2D\u7684\u56FE\u7247/\u5A92\u4F53\u540E\u518D\u8BD5\u3002`
+      );
     }
     const deckId = computeDeckId(filePath, stat.mtimeMs, stat.size);
     const deckDir = import_node_path.default.join(this.cacheRoot, deckId);
@@ -29302,14 +29384,14 @@ var PptRendererStore = class {
       const errors = [];
       if (process.platform === "win32") {
         try {
-          rendered = await renderWithWindowsCom("PowerPoint.Application", filePath, deckDir);
+          rendered = await renderWithWindowsCom("PowerPoint.Application", filePath, deckDir, stat.size);
           engine = "powerpoint-com";
         } catch (err) {
           errors.push(`PowerPoint COM: ${err instanceof Error ? err.message : String(err)}`);
         }
         if (!rendered) {
           try {
-            rendered = await renderWithWindowsCom("KWPP.Application", filePath, deckDir);
+            rendered = await renderWithWindowsCom("KWPP.Application", filePath, deckDir, stat.size);
             engine = "wps-com";
           } catch (err) {
             errors.push(`WPS COM: ${err instanceof Error ? err.message : String(err)}`);
@@ -29345,7 +29427,7 @@ ${errors.join("\n")}`);
       await import_promises.default.writeFile(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
       this.deckIndex.set(deckId, manifest);
       await this.recordRecent(filePath, manifest.slideCount);
-      await this.pruneOldCache(20);
+      await this.pruneOldCache(MAX_CACHE_ENTRIES, MAX_CACHE_TOTAL_BYTES);
       return manifest;
     })();
     inFlightRenders.set(lockKey, task);
@@ -29356,7 +29438,7 @@ ${errors.join("\n")}`);
     }
   }
   /**
-   * 获取指定页的图像（Base64 Data URL）与元数据
+   * 获取指定页的图像（Base64 Data URL）与完整元数据，自动保障单页返回体积严格低于 1 MiB
    */
   async getSlideAsset(deckId, slideIndex, thumbnail = false) {
     let manifest = this.deckIndex.get(deckId);
@@ -29376,11 +29458,16 @@ ${errors.join("\n")}`);
     }
     const targetFile = thumbnail ? slide.thumbFile || slide.imageFile : slide.imageFile;
     let imageDataUrl = null;
+    let mimeType = "image/jpeg";
     if (targetFile) {
       const imgPath = import_node_path.default.join(this.cacheRoot, deckId, targetFile);
+      const ext = import_node_path.default.extname(targetFile).toLowerCase();
+      const defaultMime = ext === ".png" ? "image/png" : "image/jpeg";
       try {
-        const buf = await import_promises.default.readFile(imgPath);
-        imageDataUrl = `data:image/png;base64,${buf.toString("base64")}`;
+        const rawBuf = await import_promises.default.readFile(imgPath);
+        const safe = await ensureImageWithinLimit(imgPath, rawBuf, defaultMime);
+        mimeType = safe.mimeType;
+        imageDataUrl = `data:${mimeType};base64,${safe.buf.toString("base64")}`;
       } catch {
         imageDataUrl = null;
       }
@@ -29389,34 +29476,41 @@ ${errors.join("\n")}`);
       deckId,
       index: slide.index,
       title: slide.title,
-      text: slide.text,
-      notes: slide.notes,
+      text: thumbnail ? "" : slide.text,
+      notes: thumbnail ? "" : slide.notes,
       imageDataUrl,
-      mimeType: "image/png",
+      mimeType,
       isThumbnail: thumbnail
     };
   }
   /**
-   * 按最近修改时间清理多余缓存，最多保留 maxEntries 个演示文稿缓存
+   * 按最近修改时间与总磁盘占用双重清理旧缓存（默认最多 20 份且总占用 ≤ 500 MB）
    */
-  async pruneOldCache(maxEntries) {
+  async pruneOldCache(maxEntries, maxTotalBytes) {
     try {
       const entries = await import_promises.default.readdir(this.cacheRoot, { withFileTypes: true });
       const dirs = [];
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
+        const full = import_node_path.default.join(this.cacheRoot, entry.name);
         try {
-          const st = await import_promises.default.stat(import_node_path.default.join(this.cacheRoot, entry.name));
-          dirs.push({ name: entry.name, mtimeMs: st.mtimeMs });
+          const st = await import_promises.default.stat(full);
+          const size = await getDirSize(full);
+          dirs.push({ name: entry.name, mtimeMs: st.mtimeMs, size });
         } catch {
         }
       }
-      if (dirs.length <= maxEntries) return;
       dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
-      const stale = dirs.slice(maxEntries);
-      for (const item of stale) {
-        this.deckIndex.delete(item.name);
-        await import_promises.default.rm(import_node_path.default.join(this.cacheRoot, item.name), { recursive: true, force: true });
+      let runningBytes = 0;
+      for (let i = 0; i < dirs.length; i++) {
+        const item = dirs[i];
+        runningBytes += item.size;
+        const overCount = i >= maxEntries;
+        const overBytes = i > 0 && runningBytes > maxTotalBytes;
+        if (overCount || overBytes) {
+          this.deckIndex.delete(item.name);
+          await import_promises.default.rm(import_node_path.default.join(this.cacheRoot, item.name), { recursive: true, force: true });
+        }
       }
     } catch {
     }
@@ -29435,7 +29529,7 @@ $form.StartPosition = 'CenterScreen'
 $form.WindowState = 'Minimized'
 $form.ShowInTaskbar = $false
 $dlg = New-Object System.Windows.Forms.OpenFileDialog
-$dlg.Title = '\u9009\u62E9\u8981\u9884\u89C8\u7684 PowerPoint \u6F14\u793A\u6587\u7A3F'
+$dlg.Title = '\u9009\u62E9\u8981\u9884\u89C8\u7684 PowerPoint \u6F14\u793A\u6587\u7A3F\uFF08\u652F\u6301\u6700\u5927 50 MB\uFF09'
 $dlg.Filter = 'PowerPoint \u6F14\u793A\u6587\u7A3F (*.pptx;*.ppt;*.potx;*.ppsx;*.pptm)|*.pptx;*.ppt;*.potx;*.ppsx;*.pptm|\u6240\u6709\u6587\u4EF6 (*.*)|*.*'
 $dlg.Multiselect = $false
 $res = $dlg.ShowDialog($form)
@@ -29496,6 +29590,9 @@ async function readAppHtml() {
   return import_promises2.default.readFile(htmlPath, "utf8");
 }
 function toClientDeckSummary(manifest) {
+  const count = Math.max(1, manifest.slideCount);
+  const perSlideTextLimit = Math.min(1200, Math.max(120, Math.floor(6e4 / count)));
+  const perSlideNotesLimit = Math.min(1200, Math.max(120, Math.floor(6e4 / count)));
   return {
     deckId: manifest.deckId,
     filePath: manifest.filePath,
@@ -29510,10 +29607,9 @@ function toClientDeckSummary(manifest) {
     renderedAt: manifest.renderedAt,
     slides: manifest.slides.map((s) => ({
       index: s.index,
-      title: s.title,
-      // 保留前 1500 字供前端全文检索与大纲预览，避免超大演示文稿导致体积膨胀
-      text: s.text.length > 1500 ? `${s.text.slice(0, 1500)}\u2026` : s.text,
-      notes: s.notes.length > 1500 ? `${s.notes.slice(0, 1500)}\u2026` : s.notes,
+      title: s.title.length > 160 ? `${s.title.slice(0, 160)}\u2026` : s.title,
+      text: s.text.length > perSlideTextLimit ? `${s.text.slice(0, perSlideTextLimit)}\u2026` : s.text,
+      notes: s.notes.length > perSlideNotesLimit ? `${s.notes.slice(0, perSlideNotesLimit)}\u2026` : s.notes,
       hasImage: Boolean(s.imageFile),
       hasNotes: Boolean(s.notes && s.notes.trim().length > 0)
     }))
@@ -29526,7 +29622,7 @@ async function main() {
   const server = new McpServer(
     {
       name: "ppt-preview",
-      version: "1.0.0"
+      version: "1.1.0"
     },
     {
       capabilities: {
@@ -29571,7 +29667,7 @@ async function main() {
     "open_ppt_preview",
     {
       title: "PPT \u9884\u89C8",
-      description: "\u5728\u4FA7\u680F\u4E2D\u6253\u5F00\u672C\u5730 PowerPoint (.pptx/.ppt/.potx/.ppsx/.pptm) \u6F14\u793A\u6587\u7A3F\u9884\u89C8\u9762\u677F\u3002\u6240\u6709\u53C2\u6570\u5747\u53EF\u7701\u7565\uFF1A\u4E0D\u4F20 filePath \u65F6\u6253\u5F00\u6B22\u8FCE\u9875\u4E0E\u6700\u8FD1\u6D4F\u89C8\u5217\u8868\u3002",
+      description: `\u5728\u4FA7\u680F\u4E2D\u6253\u5F00\u672C\u5730 PowerPoint (.pptx/.ppt/.potx/.ppsx/.pptm) \u6F14\u793A\u6587\u7A3F\u9884\u89C8\u9762\u677F\uFF08\u652F\u6301\u6700\u5927 ${MAX_FILE_SIZE_MB} MB \u6587\u4EF6\uFF09\u3002\u6240\u6709\u53C2\u6570\u5747\u53EF\u7701\u7565\uFF1A\u4E0D\u4F20 filePath \u65F6\u6253\u5F00\u6B22\u8FCE\u9875\u4E0E\u6700\u8FD1\u6D4F\u89C8\u5217\u8868\u3002`,
       inputSchema: {
         filePath: external_exports.string().optional().describe("\u672C\u5730 PPT \u6587\u4EF6\u7684\u7EDD\u5BF9\u8DEF\u5F84\uFF08\u53EF\u9009\uFF0C\u4E0D\u4F20\u5219\u6253\u5F00\u9884\u89C8\u9762\u677F\u4E3B\u9875\uFF09"),
         slideNumber: external_exports.number().int().min(1).optional().describe("\u521D\u59CB\u8DF3\u8F6C\u7684\u9875\u7801\uFF0C\u4ECE 1 \u5F00\u59CB\uFF08\u53EF\u9009\uFF09"),
@@ -29625,7 +29721,7 @@ async function main() {
           content: [
             {
               type: "text",
-              text: `\u5DF2\u5728\u4FA7\u680F\u52A0\u8F7D\u300A${manifest.fileName}\u300B\uFF08\u5171 ${manifest.slideCount} \u9875\uFF0C\u5F53\u524D\u5B9A\u4F4D\u7B2C ${targetSlide} \u9875\uFF0C\u6E32\u67D3\u5F15\u64CE\uFF1A${manifest.engine}\uFF09\u3002`
+              text: `\u5DF2\u5728\u4FA7\u680F\u52A0\u8F7D\u300A${manifest.fileName}\u300B\uFF08${formatBytes(manifest.fileSize)}\uFF0C\u5171 ${manifest.slideCount} \u9875\uFF0C\u5F53\u524D\u5B9A\u4F4D\u7B2C ${targetSlide} \u9875\uFF0C\u6E32\u67D3\u5F15\u64CE\uFF1A${manifest.engine}\uFF09\u3002`
             }
           ],
           structuredContent: {

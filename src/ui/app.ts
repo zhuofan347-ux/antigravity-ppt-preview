@@ -150,9 +150,70 @@ const state = {
   canUpdateContext: false,
 };
 
-// 内存图片缓存（按 deckId:index:thumb 缓存，切换页面零延迟）
-const assetCache = new Map<string, SlideAsset>();
+// 分级 LRU 内存缓存（避免 50MB / 超多页演示文稿在侧栏 iframe 中占用过多内存）
+const MAX_FULL_CACHE = 35;
+const MAX_THUMB_CACHE = 160;
+const fullAssetCache = new Map<string, SlideAsset>();
+const thumbAssetCache = new Map<string, SlideAsset>();
 const pendingAssetRequests = new Map<string, Promise<SlideAsset>>();
+
+// 并发请求调度器：严格限制同时在飞的 ppt_get_slide 请求数 <= 6（远低于宿主 24 并发上限）
+const MAX_CONCURRENT_ASSET_CALLS = 6;
+let activeAssetCalls = 0;
+const assetQueue: Array<() => void> = [];
+
+function enqueueAssetCall<T>(task: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const run = () => {
+      activeAssetCalls++;
+      task()
+        .then(resolve, reject)
+        .finally(() => {
+          activeAssetCalls--;
+          const next = assetQueue.shift();
+          if (next) next();
+        });
+    };
+    if (activeAssetCalls < MAX_CONCURRENT_ASSET_CALLS) {
+      run();
+    } else {
+      assetQueue.push(run);
+    }
+  });
+}
+
+function getCachedAsset(key: string, thumbnail: boolean): SlideAsset | undefined {
+  const store = thumbnail ? thumbAssetCache : fullAssetCache;
+  const hit = store.get(key);
+  if (hit) {
+    // 刷新 LRU 顺序
+    store.delete(key);
+    store.set(key, hit);
+  }
+  return hit;
+}
+
+function putCachedAsset(key: string, asset: SlideAsset, thumbnail: boolean): void {
+  const store = thumbnail ? thumbAssetCache : fullAssetCache;
+  const limit = thumbnail ? MAX_THUMB_CACHE : MAX_FULL_CACHE;
+  if (store.has(key)) store.delete(key);
+  store.set(key, asset);
+  while (store.size > limit) {
+    const oldest = store.keys().next().value;
+    if (oldest !== undefined) store.delete(oldest);
+    else break;
+  }
+}
+
+function clearDeckAssetCache(deckId: string): void {
+  for (const store of [fullAssetCache, thumbAssetCache]) {
+    for (const key of Array.from(store.keys())) {
+      if (key.startsWith(`${deckId}:`)) {
+        store.delete(key);
+      }
+    }
+  }
+}
 let scrollObserver: IntersectionObserver | null = null;
 let gridObserver: IntersectionObserver | null = null;
 let filmObserver: IntersectionObserver | null = null;
@@ -196,6 +257,12 @@ function formatEngineLabel(engine: string): string {
   }
 }
 
+function formatFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -223,7 +290,7 @@ async function callTool<T>(name: string, args: Record<string, unknown> = {}): Pr
 }
 
 /**
- * 获取单页图片资源（带内存缓存与并发合并）
+ * 获取单页图片资源（带分级 LRU 内存缓存、并发队列限流与请求合并）
  */
 async function fetchSlideAsset(
   deckId: string,
@@ -233,19 +300,21 @@ async function fetchSlideAsset(
   const versionTag =
     state.deck && state.deck.deckId === deckId ? state.deck.renderedAt : '';
   const key = `${deckId}:${versionTag}:${slideIndex}:${thumbnail ? 't' : 'f'}`;
-  const cached = assetCache.get(key);
+  const cached = getCachedAsset(key, thumbnail);
   if (cached) return cached;
 
   const inflight = pendingAssetRequests.get(key);
   if (inflight) return inflight;
 
-  const req = callTool<SlideAsset>('ppt_get_slide', {
-    deckId,
-    slideIndex,
-    thumbnail,
-  })
+  const req = enqueueAssetCall(() =>
+    callTool<SlideAsset>('ppt_get_slide', {
+      deckId,
+      slideIndex,
+      thumbnail,
+    }),
+  )
     .then((asset) => {
-      assetCache.set(key, asset);
+      putCachedAsset(key, asset, thumbnail);
       return asset;
     })
     .finally(() => {
@@ -431,7 +500,7 @@ async function renderCurrentSlide() {
   updateStageSize();
 
   const requestDeckId = deck.deckId;
-  const cached = assetCache.get(`${requestDeckId}:${deck.renderedAt}:${slideIndex}:f`);
+  const cached = getCachedAsset(`${requestDeckId}:${deck.renderedAt}:${slideIndex}:f`, false);
   if (!cached) {
     els.slideSpinner.classList.remove('hidden');
   }
@@ -440,6 +509,21 @@ async function renderCurrentSlide() {
     const asset = await fetchSlideAsset(requestDeckId, slideIndex, false);
     if (!state.deck || state.deck.deckId !== requestDeckId || state.currentSlide !== slideIndex) {
       return;
+    }
+
+    // 用按页返回的完整文本与演讲者备注回填摘要（防止超大演示文稿被初始裁剪）
+    const slideEntry = state.deck.slides[slideIndex - 1];
+    if (slideEntry) {
+      if (asset.text) slideEntry.text = asset.text;
+      if (typeof asset.notes === 'string') {
+        slideEntry.notes = asset.notes;
+        slideEntry.hasNotes = asset.notes.trim().length > 0;
+        els.notesDot.classList.toggle('hidden', !slideEntry.hasNotes);
+        if (slideEntry.hasNotes) {
+          els.notesContent.textContent = slideEntry.notes;
+          els.notesContent.classList.remove('empty');
+        }
+      }
     }
 
     els.slideSpinner.classList.add('hidden');
@@ -722,7 +806,10 @@ function applyLoadedDeck(deck: DeckSummary, initialSlide = 1) {
 
   els.docTitle.textContent = deck.fileName;
   els.docTitle.title = deck.filePath;
-  els.enginePill.textContent = formatEngineLabel(deck.engine);
+  const sizeLabel = formatFileSize(deck.fileSize);
+  els.enginePill.textContent = sizeLabel
+    ? `${sizeLabel} · ${formatEngineLabel(deck.engine)}`
+    : formatEngineLabel(deck.engine);
   els.enginePill.classList.remove('hidden');
 
   els.btnRefresh.classList.remove('hidden');
@@ -773,11 +860,7 @@ async function openDeckByPath(filePath: string, forceRefresh = false, slideNumbe
       state.recent = res.recent;
     }
     if (forceRefresh && res.deck) {
-      for (const key of Array.from(assetCache.keys())) {
-        if (key.startsWith(`${res.deck.deckId}:`)) {
-          assetCache.delete(key);
-        }
-      }
+      clearDeckAssetCache(res.deck.deckId);
     }
     els.pathBar.classList.add('hidden');
     applyLoadedDeck(res.deck, res.initialSlide ?? slideNumber);
